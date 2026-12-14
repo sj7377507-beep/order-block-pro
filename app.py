@@ -508,6 +508,93 @@ def scan_momentum_market(symbols, lookback=20):
     return pd.DataFrame(results), errors
 
 
+@st.cache_data(ttl=180, show_spinner=False)
+def scan_multi_day_range_breakouts(symbols, range_days=5):
+    """Find only stocks breaking a tight multi-day range with a strong 5m candle."""
+    results, errors = [], 0
+    chunk_size = 35
+    label, bar = st.empty(), st.progress(0)
+    total = max(len(symbols), 1)
+
+    for start in range(0, len(symbols), chunk_size):
+        chunk = symbols[start:start + chunk_size]
+        scanned = min(start + len(chunk), total)
+        pct = int(scanned / total * 100)
+        label.markdown(f"**Range Breakout Scan: {pct}%** ({scanned:,} / {total:,} stocks)")
+        bar.progress(pct)
+
+        try:
+            intra_raw = yf.download(
+                chunk, period="5d", interval="5m", group_by="ticker",
+                progress=False, threads=True, auto_adjust=True, prepost=False
+            )
+            daily_raw = yf.download(
+                chunk, period="1mo", interval="1d", group_by="ticker",
+                progress=False, threads=True, auto_adjust=True, prepost=False
+            )
+
+            for symbol in chunk:
+                try:
+                    intra = extract_frame(intra_raw, symbol, chunk).sort_index()
+                    daily = extract_frame(daily_raw, symbol, chunk).sort_index()
+                    if len(intra) < 22 or len(daily) < range_days + 1:
+                        continue
+
+                    # Ignore the currently forming 5-minute candle and today's
+                    # unfinished daily candle when defining the multi-day range.
+                    bars = intra.iloc[:-1]
+                    completed_daily = daily.iloc[:-1]
+                    if len(bars) < 22 or len(completed_daily) < range_days:
+                        continue
+
+                    base = completed_daily.tail(range_days)
+                    range_high = float(base["High"].max())
+                    range_low = float(base["Low"].min())
+                    if range_low <= 0:
+                        continue
+                    range_pct = (range_high - range_low) / range_low * 100
+                    if range_pct > 2.5:
+                        continue
+
+                    latest = bars.iloc[-1]
+                    prior = bars.iloc[-21:-1]
+                    candle_range = float(latest["High"] - latest["Low"])
+                    body_pct = (abs(float(latest["Close"] - latest["Open"])) / candle_range * 100) if candle_range > 0 else 0
+                    avg_volume = float(prior["Volume"].mean())
+                    latest_volume = float(latest["Volume"]) if pd.notna(latest["Volume"]) else 0
+                    rvol = latest_volume / avg_volume if avg_volume > 0 else 0
+                    price = float(latest["Close"])
+
+                    if price > range_high and latest["Close"] > latest["Open"] and body_pct >= 50 and rvol >= 1.5:
+                        direction = "UP BREAKOUT"
+                    elif price < range_low and latest["Close"] < latest["Open"] and body_pct >= 50 and rvol >= 1.5:
+                        direction = "DOWN BREAKOUT"
+                    else:
+                        continue
+
+                    results.append({
+                        "Symbol": symbol.replace(".NS", ""),
+                        "LTP": round(price, 2),
+                        "Breakout": direction,
+                        "Range Days": range_days,
+                        "Range %": round(range_pct, 2),
+                        "Range High": round(range_high, 2),
+                        "Range Low": round(range_low, 2),
+                        "5m Volume x": round(rvol, 2),
+                    })
+                except Exception:
+                    errors += 1
+        except Exception:
+            errors += len(chunk)
+
+    label.markdown("**Range Breakout Scan: 100% — Complete**")
+    bar.progress(100)
+    time.sleep(0.2)
+    label.empty()
+    bar.empty()
+    return pd.DataFrame(results), errors
+
+
 # ==========================================
 # SESSION STATE
 # ==========================================
@@ -521,6 +608,9 @@ if "momentum_results" not in st.session_state:
 if "market_results" not in st.session_state:
     st.session_state.market_results = pd.DataFrame()
 
+if "range_breakout_results" not in st.session_state:
+    st.session_state.range_breakout_results = pd.DataFrame()
+
 
 # ==========================================
 # SIDEBAR
@@ -530,10 +620,11 @@ st.sidebar.title("📌 OrderBlock Karkhana")
 
 page = st.sidebar.radio(
     "Go to Page",
-    ["🚀 SUPER INTRADAY", "⚡ Instant Move"],
+    ["🚀 SUPER INTRADAY", "⚡ Instant Move", "🎯 RANGE BREAKOUT ONLY"],
     format_func=lambda item: (
         f"1. {item}" if item == "🚀 SUPER INTRADAY"
-        else f"2. {item}"
+        else f"2. {item}" if item == "⚡ Instant Move"
+        else f"3. {item}"
     ),
 )
 
@@ -985,3 +1076,43 @@ elif page == "⚡ Instant Move":
         "buying ka proof nahi hain. Broker ke live chart par verify karein; "
         "ye automatic buy/sell advice nahi hai."
     )
+
+
+elif page == "🎯 RANGE BREAKOUT ONLY":
+
+    st.title("🎯 RANGE BREAKOUT ONLY")
+    st.caption(
+        "Sirf un NSE stocks ko dikhata hai jo pichhle 5 completed trading days "
+        "ek tight range (2.5% tak) mein rahe aur ab strong 5-minute candle se "
+        "range ke upar ya neeche nikle."
+    )
+
+    if st.button(
+        "🔍 SCAN RANGE BREAKOUT STOCKS",
+        type="primary",
+        use_container_width=True,
+        key="scan_range_only"
+    ):
+        scan_multi_day_range_breakouts.clear()
+        with st.spinner("Checking tight multi-day ranges and fresh breakouts..."):
+            result, errors = scan_multi_day_range_breakouts(ALL_NSE_SYMBOLS, 5)
+        st.session_state.range_breakout_results = result
+        st.session_state.range_breakout_scan_time = datetime.now().strftime("%d-%m-%Y %H:%M:%S")
+        st.session_state.range_breakout_errors = errors
+
+    breakout_df = st.session_state.range_breakout_results
+    if not breakout_df.empty:
+        st.caption(
+            f"Last scan: {st.session_state.get('range_breakout_scan_time', 'N/A')} "
+            f"| Matching stocks: {len(breakout_df)} "
+            f"| Errors/skips: {st.session_state.get('range_breakout_errors', 0)}"
+        )
+        st.dataframe(
+            breakout_df,
+            use_container_width=True,
+            hide_index=True
+        )
+    elif st.session_state.get("range_breakout_scan_time"):
+        st.info("Abhi koi stock diye gaye breakout conditions ko match nahi karta.")
+    else:
+        st.info("Scan button dabayein. Sirf confirmed range breakout stocks yahan dikhenge.")
