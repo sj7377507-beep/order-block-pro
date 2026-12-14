@@ -512,7 +512,9 @@ def scan_momentum_market(symbols, lookback=20):
 def scan_multi_day_range_breakouts(symbols, range_days=5):
     """Find only stocks breaking a tight multi-day range with a strong 5m candle."""
     results, errors = [], 0
-    chunk_size = 35
+    # One intraday download per batch; derive daily range from the same data.
+    # Larger batches reduce Yahoo Finance requests substantially.
+    chunk_size = 80
     label, bar = st.empty(), st.progress(0)
     total = max(len(symbols), 1)
 
@@ -525,23 +527,28 @@ def scan_multi_day_range_breakouts(symbols, range_days=5):
 
         try:
             intra_raw = yf.download(
-                chunk, period="5d", interval="5m", group_by="ticker",
-                progress=False, threads=True, auto_adjust=True, prepost=False
-            )
-            daily_raw = yf.download(
-                chunk, period="1mo", interval="1d", group_by="ticker",
-                progress=False, threads=True, auto_adjust=True, prepost=False
+                chunk, period="7d", interval="5m", group_by="ticker",
+                progress=False, threads=True, auto_adjust=True,
+                prepost=False, timeout=20
             )
 
             for symbol in chunk:
                 try:
                     intra = extract_frame(intra_raw, symbol, chunk).sort_index()
-                    daily = extract_frame(daily_raw, symbol, chunk).sort_index()
-                    if len(intra) < 22 or len(daily) < range_days + 1:
+                    if len(intra) < 22:
                         continue
 
-                    # Ignore the currently forming 5-minute candle and today's
-                    # unfinished daily candle when defining the multi-day range.
+                    # Build daily OHLCV from the already-downloaded 5m candles,
+                    # avoiding a second Yahoo request for every batch.
+                    daily = intra.groupby(intra.index.date).agg({
+                        "Open": "first", "High": "max", "Low": "min",
+                        "Close": "last", "Volume": "sum"
+                    }).dropna(subset=["Open", "High", "Low", "Close"])
+                    if len(daily) < range_days + 1:
+                        continue
+
+                    # Ignore the latest (possibly unfinished) 5m candle and
+                    # latest daily session, matching the original scan logic.
                     bars = intra.iloc[:-1]
                     completed_daily = daily.iloc[:-1]
                     if len(bars) < 22 or len(completed_daily) < range_days:
@@ -1093,7 +1100,6 @@ elif page == "🎯 RANGE BREAKOUT ONLY":
         use_container_width=True,
         key="scan_range_only"
     ):
-        scan_multi_day_range_breakouts.clear()
         with st.spinner("Checking tight multi-day ranges and fresh breakouts..."):
             result, errors = scan_multi_day_range_breakouts(ALL_NSE_SYMBOLS, 5)
         st.session_state.range_breakout_results = result
